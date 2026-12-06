@@ -15,6 +15,23 @@ use crate::store::{LoadError, Store};
 
 const SCHEMA_VERSION: &str = "1";
 
+/// How memories arriving by git are admitted (see [`crate::gitprov`]).
+pub struct Admission<'a> {
+    /// Changes when the policy or git HEAD changes, forcing a rebuild.
+    pub salt: String,
+    /// File name → reason for files held by the policy. Called only on rebuild.
+    pub holds: &'a dyn Fn() -> Result<std::collections::HashMap<String, String>>,
+}
+
+impl Admission<'_> {
+    pub fn none() -> Admission<'static> {
+        Admission {
+            salt: String::new(),
+            holds: &|| Ok(Default::default()),
+        }
+    }
+}
+
 pub struct Index {
     conn: Connection,
 }
@@ -148,9 +165,9 @@ impl Index {
     /// When the quick signature is unchanged, the full per-file fingerprint
     /// is skipped for up to `FULL_CHECK_SECS`; files edited in place by hand
     /// are therefore picked up within that window (or by `hippo reindex`).
-    pub fn sync(&mut self, store: &Store) -> Result<Vec<LoadError>> {
+    pub fn sync(&mut self, store: &Store, adm: &Admission) -> Result<Vec<LoadError>> {
         const FULL_CHECK_SECS: i64 = 30;
-        let quick = Self::quick_signature(store);
+        let quick = format!("{}#{}", Self::quick_signature(store), adm.salt);
         let now = chrono::Utc::now().timestamp();
         let checked_at: i64 = self
             .meta("full_checked_at")?
@@ -161,23 +178,33 @@ impl Index {
         {
             return self.errors();
         }
-        let fp = Self::fingerprint(store)?;
+        let fp = format!("{}#{}", Self::fingerprint(store)?, adm.salt);
         if self.meta("fingerprint")?.as_deref() != Some(fp.as_str()) {
-            self.rebuild_with(store, &fp)?;
+            self.rebuild_with(store, &fp, adm)?;
         }
         self.set_meta("quick", &quick)?;
         self.set_meta("full_checked_at", &now.to_string())?;
         self.errors()
     }
 
-    pub fn rebuild(&mut self, store: &Store) -> Result<Vec<LoadError>> {
-        let fp = Self::fingerprint(store)?;
-        self.rebuild_with(store, &fp)?;
+    pub fn rebuild(&mut self, store: &Store, adm: &Admission) -> Result<Vec<LoadError>> {
+        let fp = format!("{}#{}", Self::fingerprint(store)?, adm.salt);
+        self.rebuild_with(store, &fp, adm)?;
         self.errors()
     }
 
-    fn rebuild_with(&mut self, store: &Store, fp: &str) -> Result<()> {
-        let (loaded, errors) = store.load_all()?;
+    fn rebuild_with(&mut self, store: &Store, fp: &str, adm: &Admission) -> Result<()> {
+        let (mut loaded, errors) = store.load_all()?;
+        let holds = (adm.holds)()?;
+        for l in &mut loaded {
+            if let Some(reason) = l
+                .path
+                .file_name()
+                .and_then(|n| holds.get(&*n.to_string_lossy()))
+            {
+                crate::gitprov::apply_hold(&mut l.memory, reason);
+            }
+        }
         let tx = self.conn.transaction()?;
         tx.execute_batch("DELETE FROM memories; DELETE FROM memories_fts; DELETE FROM errors;")?;
         {

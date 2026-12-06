@@ -194,47 +194,61 @@ impl Ledger {
 
     pub fn verify_writer(&self, writer: &str) -> Result<ChainReport> {
         let lines = read_lines(&self.path_for(writer))?;
-        let mut report = ChainReport {
-            writer: writer.to_string(),
-            events: lines.len(),
-            problems: vec![],
-        };
-        let mut prev = GENESIS.to_string();
-        let mut expected_seq = 1;
-        for (i, line) in lines.iter().enumerate() {
-            let lineno = i + 1;
-            let ev: Event = match serde_json::from_str(line) {
-                Ok(e) => e,
-                Err(e) => {
-                    report
-                        .problems
-                        .push(format!("line {lineno}: unparseable ({e})"));
-                    // The chain cannot continue past an unparseable line.
-                    break;
-                }
-            };
-            if ev.body.seq != expected_seq {
-                report.problems.push(format!(
-                    "line {lineno}: seq {} (expected {expected_seq})",
-                    ev.body.seq
-                ));
-            }
-            if ev.body.prev_hash != prev {
-                report.problems.push(format!(
-                    "line {lineno}: prev_hash does not match the previous line"
-                ));
-            }
-            let computed = body_hash(&ev.body)?;
-            if computed != ev.hash {
+        verify_lines(writer, &lines)
+    }
+}
+
+/// Verify a ledger file's content (used by `hippo ci` on committed blobs).
+pub fn verify_text(writer: &str, text: &str) -> Result<ChainReport> {
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    verify_lines(writer, &lines)
+}
+
+fn verify_lines(writer: &str, lines: &[String]) -> Result<ChainReport> {
+    let mut report = ChainReport {
+        writer: writer.to_string(),
+        events: lines.len(),
+        problems: vec![],
+    };
+    let mut prev = GENESIS.to_string();
+    let mut expected_seq = 1;
+    for (i, line) in lines.iter().enumerate() {
+        let lineno = i + 1;
+        let ev: Event = match serde_json::from_str(line) {
+            Ok(e) => e,
+            Err(e) => {
                 report
                     .problems
-                    .push(format!("line {lineno}: hash mismatch (event was edited)"));
+                    .push(format!("line {lineno}: unparseable ({e})"));
+                // The chain cannot continue past an unparseable line.
+                break;
             }
-            prev = ev.hash.clone();
-            expected_seq = ev.body.seq + 1;
+        };
+        if ev.body.seq != expected_seq {
+            report.problems.push(format!(
+                "line {lineno}: seq {} (expected {expected_seq})",
+                ev.body.seq
+            ));
         }
-        Ok(report)
+        if ev.body.prev_hash != prev {
+            report.problems.push(format!(
+                "line {lineno}: prev_hash does not match the previous line"
+            ));
+        }
+        let computed = body_hash(&ev.body)?;
+        if computed != ev.hash {
+            report
+                .problems
+                .push(format!("line {lineno}: hash mismatch (event was edited)"));
+        }
+        prev = ev.hash.clone();
+        expected_seq = ev.body.seq + 1;
     }
+    Ok(report)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

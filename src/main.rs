@@ -97,6 +97,15 @@ enum Cmd {
     },
     /// Rebuild the local search index from the memory files.
     Reindex,
+    /// Review gate for pull requests: exit non-zero when a diff adds or changes
+    /// directives, raises a memory's tier or status, or rewrites the ledger.
+    Ci {
+        /// Base to compare against (default: origin/HEAD, else HEAD~1).
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "HEAD")]
+        head: String,
+    },
     /// Run the MCP server over stdio (launched by agents).
     Serve {
         /// Which agent launched this server (claude, codex, cursor, antigravity).
@@ -514,6 +523,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         c.what
                     );
                 }
+            }
+        }
+        Cmd::Ci { base, head } => {
+            let root = project_root(&cli.dir)?;
+            hippocampus::ci::ensure_git(&root)?;
+            let base = base.unwrap_or_else(|| hippocampus::ci::default_base(&root));
+            println!("Comparing .hippocampus/ between {base} and {head}\n");
+            let findings = hippocampus::ci::check(&root, &base, &head)?;
+            if !hippocampus::ci::report(&findings) {
+                return Ok(ExitCode::FAILURE);
             }
         }
         Cmd::Reindex => {

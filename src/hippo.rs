@@ -10,7 +10,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 
 use crate::config::Config;
-use crate::index::{Hit, Index, Query};
+use crate::gitprov::GitPolicy;
+use crate::index::{Admission, Hit, Index, Query};
 use crate::ledger::{ChainReport, Event, Ledger, NewEvent, Op};
 use crate::model::{
     Creator, FORMAT_VERSION, Kind, Memory, Meta, Source, SourceType, Status, Tier, Visibility,
@@ -218,15 +219,79 @@ impl Hippo {
 
     // ----------------------------------------------------------------- index
 
+    fn git_policy(&self) -> GitPolicy {
+        GitPolicy::new(&self.root, self.config.git_trust)
+    }
+
     pub fn index(&self) -> Result<Index> {
         let mut idx = Index::open(&self.local_dir().join("index.sqlite"))?;
-        idx.sync(&self.store)?;
+        let policy = self.git_policy();
+        let holds = || policy.holds(&self.store.shared_dir);
+        idx.sync(
+            &self.store,
+            &Admission {
+                salt: policy.salt(),
+                holds: &holds,
+            },
+        )?;
         Ok(idx)
     }
 
     pub fn reindex(&self) -> Result<Vec<LoadError>> {
         let mut idx = Index::open(&self.local_dir().join("index.sqlite"))?;
-        idx.rebuild(&self.store)
+        let policy = self.git_policy();
+        let holds = || policy.holds(&self.store.shared_dir);
+        idx.rebuild(
+            &self.store,
+            &Admission {
+                salt: policy.salt(),
+                holds: &holds,
+            },
+        )
+    }
+
+    /// Memory files held by the git trust policy: file name → reason.
+    pub fn holds(&self) -> Result<HashMap<String, String>> {
+        self.git_policy().holds(&self.store.shared_dir)
+    }
+
+    /// Every memory as agents see it: git trust holds applied.
+    pub fn load_effective(&self) -> Result<Vec<Memory>> {
+        let (loaded, _) = self.store.load_all()?;
+        let holds = self.holds()?;
+        Ok(loaded
+            .into_iter()
+            .map(|l| {
+                let mut m = l.memory;
+                if let Some(r) = l
+                    .path
+                    .file_name()
+                    .and_then(|n| holds.get(&*n.to_string_lossy()))
+                {
+                    crate::gitprov::apply_hold(&mut m, r);
+                }
+                m
+            })
+            .collect())
+    }
+
+    /// One memory as agents see it, and whether git trust holds it.
+    pub fn get_effective(&self, id: &str) -> Result<(Memory, Option<String>)> {
+        let id = self.resolve_id(id)?;
+        let path = self
+            .store
+            .find_path(&id)?
+            .ok_or_else(|| anyhow!("no memory with id {id}"))?;
+        let mut m = self.store.get(&id)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let hold = self.holds()?.remove(&name);
+        if let Some(r) = &hold {
+            crate::gitprov::apply_hold(&mut m, r);
+        }
+        Ok((m, hold))
     }
 
     pub fn search(&self, q: &Query) -> Result<Vec<Hit>> {
@@ -568,14 +633,20 @@ impl Hippo {
         if !actor.is_human() {
             bail!("only a person can approve memories");
         }
-        let mut m = self.get(id)?;
-        match m.meta.status {
+        let (effective, hold) = self.get_effective(id)?;
+        match effective.meta.status {
             Status::Pending | Status::Quarantined => {}
-            Status::Active if !m.meta.reviewed => {}
-            Status::Active => bail!("{} is already active and reviewed", m.id()),
-            s => bail!("{} is {s}; it cannot be approved", m.id()),
+            Status::Active if !effective.meta.reviewed => {}
+            Status::Active => bail!("{} is already active and reviewed", effective.id()),
+            s => bail!("{} is {s}; it cannot be approved", effective.id()),
         }
-        let before = (m.meta.status, m.meta.tier);
+        let before = (effective.meta.status, effective.meta.tier);
+        // Rewrite the file as stored, not the held view: approving makes the
+        // content local, which the git trust policy trusts.
+        let mut m = self.store.get(effective.id())?;
+        if let Some(r) = hold {
+            m.meta.notes.push(format!("accepted from git ({r})"));
+        }
         m.meta.status = Status::Active;
         m.meta.tier = Tier::T0;
         m.meta.reviewed = true;
@@ -646,10 +717,9 @@ impl Hippo {
 
     /// Items that need a person: pending, quarantined, and active-unreviewed.
     pub fn inbox(&self) -> Result<Vec<Memory>> {
-        let (loaded, _) = self.store.load_all()?;
-        let mut items: Vec<Memory> = loaded
+        let mut items: Vec<Memory> = self
+            .load_effective()?
             .into_iter()
-            .map(|l| l.memory)
             .filter(|m| {
                 matches!(m.meta.status, Status::Pending | Status::Quarantined)
                     || (m.meta.status == Status::Active && !m.meta.reviewed)
@@ -662,7 +732,7 @@ impl Hippo {
     // ------------------------------------------------------------------- why
 
     pub fn why(&self, id: &str) -> Result<Lineage> {
-        let memory = self.get(id)?;
+        let memory = self.get_effective(id)?.0;
         let (loaded, _) = self.store.load_all()?;
         let by_id: HashMap<String, Memory> = loaded
             .into_iter()

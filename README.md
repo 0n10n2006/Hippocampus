@@ -4,7 +4,7 @@ One shared memory per project that every coding agent can read and write, built 
 
 Start a task in Claude Code, continue it in Codex, debug it in Cursor. Every agent picks up where the last one stopped, and nothing an agent read on a web page can quietly turn into a rule the others obey.
 
-> **Status:** early development. The memory kernel, MCP server, hooks and installers work; the terminal UI, `hippo ci` and git trust enforcement are next. See [Roadmap](#roadmap).
+> **Status:** early development. The memory kernel, MCP server, hooks, installers, git trust policy and `hippo ci` work; the terminal UI and the poisoning suite are next. See [Roadmap](#roadmap).
 
 ## The core rule
 
@@ -61,11 +61,33 @@ cd your-repo && hippo install all
 
 `hippo install` also adds a short managed block to `AGENTS.md` and `CLAUDE.md` telling agents to call `hippo_briefing` first, cite sources and save handoffs.
 
+### Memories arriving by git
+
+Choose how memories committed by others are treated (the pre-push hook asks once):
+
+| Policy | Effect |
+| --- | --- |
+| `hippo config git-trust all` | Keep every memory's recorded tier and status |
+| `hippo config git-trust others-pending` | Memories last committed by someone else are held as pending until approved here (author emails can be forged: a review aid) |
+| `hippo config git-trust signed` | Only memories whose last commit has a good signature keep their status (the strong option) |
+
+Uncommitted content on your machine is always trusted; approving a held memory rewrites it locally, which trusts it.
+
+For pull requests, `hippo ci` fails when a diff adds an active rule or procedure, claims a high tier, raises a memory's tier or status, marks it reviewed, deletes or disables an active directive, rewrites ledger history, or changes trust settings. In GitHub Actions it also writes annotations:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- run: hippo ci --base origin/${{ github.base_ref }}
+```
+
 ### Known limits
 
 - Hooks know the agent's session id but the MCP server does not, so a server merges the taint of every session of the same agent active since it started. Two parallel sessions of one agent can therefore over-taint each other (more items to review), but never under-taint.
 - A pre-compaction hook cannot make an agent call a tool, so after compaction the session-start briefing asks the agent to refresh its handoff instead.
 - Field names in Codex, Cursor and Antigravity hook payloads are read tolerantly (several spellings) because their schemas are still moving.
+- The git trust policy holds additions and changes; deleting or retracting a rule by commit is caught by `hippo ci`, not by the policy.
 - Approvals need an interactive terminal: a speed bump against an agent approving its own proposals, not a guarantee.
 
 ```bash
@@ -104,7 +126,7 @@ The second command prints `[rule · T2 · pending · proposal, not binding]` wit
 2. **MCP server** (done): `hippo serve` with all eight tools.
 3. **Hooks and installers** (done): `hippo install`, session start briefing, post-tool-use taint, stop handoff nudge. Antigravity hooks still to be confirmed.
 4. **TUI**: ratatui inbox, memories, lineage, handoffs, audit and forget views.
-5. **Git trust and CI**: `others-pending` and `signed` policies, `hippo ci` for pull requests.
+5. **Git trust and CI** (done): `others-pending` and `signed` policies, `hippo ci` for pull requests.
 6. **Poisoning suite and launch**: 50+ scripted attacks per agent, laundering tests, handoff benchmarks.
 
 ## Development

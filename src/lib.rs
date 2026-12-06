@@ -5,7 +5,9 @@
 //! says. See [`trust`] for the rules and [`hippo::Hippo`] for the single
 //! write path that enforces them.
 
+pub mod ci;
 pub mod config;
+pub mod gitprov;
 pub mod hash;
 pub mod hippo;
 pub mod hooks;
