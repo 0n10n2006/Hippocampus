@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install hippo from GitHub releases.
 #
-#   curl -fsSL https://raw.githubusercontent.com/0n10n2006/Hippocampus/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/0n10n2006/Hippocampus/HEAD/install.sh | sh
 #
 # Environment: HIPPO_VERSION (default: latest), HIPPO_INSTALL_DIR
 # (default: ~/.local/bin), HIPPO_REPO (default: 0n10n2006/Hippocampus).

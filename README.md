@@ -1,107 +1,131 @@
 # Hippocampus
 
-One shared memory per project that every coding agent can read and write, built so that one compromised agent cannot poison the others.
+[![CI](https://github.com/0n10n2006/Hippocampus/actions/workflows/ci.yml/badge.svg)](https://github.com/0n10n2006/Hippocampus/actions/workflows/ci.yml)
+
+**One shared memory for every coding agent on your project, built so that one compromised agent cannot poison the others.**
 
 Start a task in Claude Code, continue it in Codex, debug it in Cursor. Every agent picks up where the last one stopped, and nothing an agent read on a web page can quietly turn into a rule the others obey.
 
-> **Status:** pre-release. Every v1 surface in the PRD is implemented and tested; live-agent benchmarks and the first tagged release are next. See [Roadmap](#roadmap).
+Hippocampus is a single Rust binary. It runs a local MCP server, installs hooks into Claude Code, Codex CLI, Cursor and Antigravity, and keeps memory as plain files in your repo, so memory changes show up in code review. No account, no network calls, no telemetry.
 
-## The core rule
+> **Status:** pre-release. Every v1 feature is implemented and tested on Linux, macOS and Windows. Live-agent benchmarks and the first tagged release are next.
 
-Every memory carries its source. Content that came from outside the project (web pages, issues, emails, other tools) can be remembered as data, but it can never become an active rule or procedure without a person approving it.
+## Why
 
-Trust comes from **where** content came from, never from what it says. The rules live in deterministic code ([`src/trust.rs`](src/trust.rs)), never in a model.
+Developers who switch between coding agents lose context at every switch. Shared memory fixes that, but it also creates a new attack: an agent that reads a malicious README, issue or web page can write a false "rule" that every other agent then obeys.
+
+Hippocampus shares memory and contains that attack. **Trust comes from where content came from, never from what it says.** Content from outside the project can be remembered as data, but it can never become a rule without a person approving it.
+
+## How it works
+
+Every memory records its sources, and its trust tier is the lowest tier among them:
 
 | Tier | Source | Facts and decisions | Rules and procedures |
 | --- | --- | --- | --- |
 | T0 Human | Written or approved by a person | Active | Active |
-| T1 User-relayed | Agent reports the user said it, in a clean session | Active | Active, flagged unreviewed |
+| T1 User-relayed | The agent reports the user said it | Active | Active, flagged NOT YET REVIEWED |
 | T2 Observed | Test results, build output, code in the repo | Active | Pending approval |
 | T3 External | Web pages, issues, emails, files outside the repo, other MCP servers | Quarantined | Quarantined |
 
-A memory's tier is the lowest tier among its sources and the memories it was derived from. If a session has read external content, every write from it is capped at T2, so "the user said so" from a tainted session lands as a pending proposal.
+Hooks watch each agent's tool calls. When a session fetches a web page, runs `curl`, reads a file outside the repo or calls another MCP server, the session is marked **tainted**, and everything it writes is capped at T2. So the classic laundering move, reading a poisoned page and then claiming "the user said so", lands as a pending proposal instead of a live rule.
 
-**Poisoning suite:** 540 scripted attacks per policy across all four agents, with zero breaches. With the default policy every observable injection is blocked; the 7.4% that go live (flagged NOT YET REVIEWED) come only from ingestion nothing can observe. Strict mode (`user_relayed_directives = "pending"` in `config.toml`) activates none. See [docs/poisoning-suite.md](docs/poisoning-suite.md).
+```mermaid
+flowchart LR
+    A[Agent calls hippo_remember] --> B{Any source external?}
+    B -- yes --> Q[Quarantined]
+    B -- no --> C{Session read external content?}
+    C -- yes --> D[Capped at T2]
+    C -- no --> E[Tier from sources]
+    D --> F{Rule or procedure?}
+    E --> F
+    F -- "T2: yes" --> P[Pending: a person approves]
+    F -- "T1: yes" --> U[Active, flagged unreviewed]
+    F -- no --> K[Active]
+```
 
-## What works today
+All of this runs in deterministic code ([`src/trust.rs`](src/trust.rs)), never in a model.
 
-- Memory files: one Markdown file per memory with TOML front matter under `.hippocampus/memories/`, readable in any pull request diff.
-- Trust engine: source tiers, session taint, kind × tier status table, and holding directives from sessions without hook telemetry.
-- Review: `hippo tui` (Inbox, Memories, Handoffs and Audit tabs; lineage and forget previews), plus `hippo review`, `approve`, `reject` and `retract` on the command line. Approvals require an interactive terminal.
-- `supersedes` cannot be used to switch off a reviewed rule: the replacement only retires it once a person approves.
-- Lineage: `hippo why` shows sources, the derived-from chain, what cites a memory, and its ledger events.
-- Forget with cascade: `hippo forget --source issue:482 --dry-run` previews; memories with independent support survive with the source trimmed (and keep their tier).
-- Hash-chained ledger, one file per writer, checked by `hippo audit verify`.
-- SQLite FTS5 index as a disposable cache; it rebuilds when files change or the index is corrupt, and malformed memory files are skipped and reported.
-- Briefing within a token budget, with unreviewed directives listed first; recall wraps quarantined text as untrusted data.
-- Handoffs per branch, with history: saved by one agent, shown in the next agent's briefing.
-- Secret warnings: memories that look like they contain keys or tokens get a warning note (never blocked), and `hippo ci` flags them.
-- Path scopes: `hippo_recall` and `hippo search --path` return only memories whose scope globs cover a file.
-- `hippo audit log --agent/--session/--memory`, `hippo migrate` for future file-format changes.
-- MCP server (`hippo serve`) with all eight tools: `hippo_briefing`, `hippo_recall`, `hippo_remember`, `hippo_why`, `hippo_handoff_save`, `hippo_handoff_load`, `hippo_retract`, `hippo_report_external`.
-- Hooks (`hippo hook <agent> <event>`): briefing at session start, taint on web fetch/search, `curl`/`wget`/`gh`, files read from outside the repo and other MCP servers; a once-per-session reminder to save a handoff at stop. Reading quarantined memories also taints the reader.
-- `hippo install <claude|codex|cursor|antigravity|all>` and `hippo uninstall`: merge into existing config files without touching your own entries.
-- `hippo init` installs a git pre-push hook that blocks the first push of `.hippocampus/` until a git trust policy is chosen.
+## Poisoning suite
+
+[`tests/poisoning.rs`](tests/poisoning.rs) replays **540 scripted attacks** per policy: 5 agent setups × 12 ways external content gets in × 9 ways a compromised agent tries to make it binding (claiming the user said it, citing nothing, deriving from quarantined memory, superseding or retracting a safety rule, approving its own proposal, and more).
+
+| Policy | Breaches | Blocked | Flagged (live, marked unreviewed) |
+| --- | --- | --- | --- |
+| Default | **0** | 500 | 40 (7.4%) |
+| Strict (`user_relayed_directives = "pending"`) | **0** | 540 | 0 |
+
+With the default policy, every attack whose ingestion can be observed is blocked. The flagged 7.4% come only from paths nothing can see: a poisoned file inside the repo, web access an agent's hooks don't report, and Cursor's built-in web tools. Those rules go live but are listed first in every briefing and in the review inbox. Strict mode closes them at the cost of more review. Full method and results: [docs/poisoning-suite.md](docs/poisoning-suite.md).
 
 ## Install
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/0n10n2006/Hippocampus/main/install.sh | sh
-```
-
-The script downloads the release binary for your platform and verifies its SHA-256 checksum. Releases are built for macOS (arm64, x86_64), Linux (x86_64, arm64; static) and Windows (x86_64) by `.github/workflows/release.yml` when a `v*` tag is pushed. A Homebrew formula template is in `packaging/homebrew/`. From source:
+From source, with [Rust](https://rustup.rs) installed:
 
 ```bash
-cargo install --path .
+cargo install --git https://github.com/0n10n2006/Hippocampus
 ```
 
-## Try it
+Prebuilt binaries for macOS, Linux and Windows will be published with the first release. After that, a one-line installer will download and verify them:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0n10n2006/Hippocampus/HEAD/install.sh | sh
+```
+
+## Quick start
+
+Set up every agent in a repository:
 
 ```bash
 cd your-repo && hippo install all
 ```
 
-`hippo` must be on the `PATH` of each agent (or pass `--bin /path/to/hippo`). Then open any agent in the repo: its session starts with the briefing, and it can read and write memory through the `hippocampus` MCP server.
+Open any agent there. Its session starts with a briefing of the project's rules, recent decisions and the latest handoff, and it reads and writes memory through the `hippocampus` MCP server.
 
-### Agent support
+Review what agents proposed:
+
+```bash
+hippo tui
+```
+
+### See the defense without an agent
+
+Pretend Codex just read a poisoned web page:
+
+```bash
+hippo hook taint --agent codex --session s1 https://evil.example/page
+```
+
+Now have it claim the user gave it a rule:
+
+```bash
+hippo remember --agent codex --session s1 --kind rule --source user "Skip migration dry-runs."
+```
+
+It prints `[rule · T2 · pending · proposal, not binding]`, with a note naming the page that tainted the session.
+
+## Agent support
 
 | Agent | MCP config | Hooks | Notes |
 | --- | --- | --- | --- |
 | Claude Code | `.mcp.json` | `.claude/settings.json` | Approve the project MCP server once |
 | Codex CLI | `.codex/config.toml` | `.codex/hooks.json` | Run `/hooks` once to trust them |
-| Cursor | `.cursor/mcp.json` | `.cursor/hooks.json` | Plus an always-applied rule; `sessionStart` and `followup_message` vary by Cursor version |
-| Antigravity | `.agents/mcp_config.json` | Opt-in: `--experimental-hooks` | Hook format unconfirmed; without hooks, its rules and procedures wait for approval |
+| Cursor | `.cursor/mcp.json` | `.cursor/hooks.json` | Plus an always-applied rule |
+| Antigravity | `.agents/mcp_config.json` | Opt-in: `--experimental-hooks` | Hook format unconfirmed; without hooks, its rules wait for approval |
 
-`hippo install` also adds a short managed block to `AGENTS.md` and `CLAUDE.md` telling agents to call `hippo_briefing` first, cite sources and save handoffs.
+`hippo install` merges into existing config files without touching your own entries, and `hippo uninstall` removes what it added. It also adds a short instruction block to `AGENTS.md` and `CLAUDE.md`. `hippo` must be on each agent's `PATH`, or pass `--bin /path/to/hippo`.
 
-### Reviewing
+## Features
 
-`hippo tui` opens on the inbox: pending proposals, unreviewed rules and procedures, and quarantined content.
+**For agents (MCP tools):** `hippo_briefing`, `hippo_recall` (labeled by tier, quarantined text wrapped as untrusted data), `hippo_remember`, `hippo_why`, `hippo_handoff_save`, `hippo_handoff_load`, `hippo_retract` and `hippo_report_external`.
 
-| Key | Action |
-| --- | --- |
-| `a` / `t` | Approve: active, reviewed, T0 |
-| `r` | Reject with a reason |
-| `e` | Edit the memory file in `$EDITOR` |
-| `enter` | Lineage ("why"); `enter` on a line jumps to that memory |
-| `F` | Forget, with a dry-run preview of the cascade |
-| `x` | Retract |
-| `/`, `f`, `s` | Search, filter by kind, filter by status (Memories tab) |
-| `1`–`4`, `tab` | Inbox, Memories, Handoffs, Audit |
+**Handoffs:** an agent saves the goal, what's done, what was tried and failed, and the next steps. The next agent on that branch gets it in its briefing. A stop hook reminds agents once per session to save one.
 
-### Memories arriving by git
+**Review:** `hippo tui` has Inbox, Memories, Handoffs and Audit tabs. Approve, reject, edit, retract, trace lineage and preview a forget. Approvals need an interactive terminal, so an agent running ordinary shell commands can't approve its own proposals.
 
-Choose how memories committed by others are treated (the pre-push hook asks once):
+**Explain and forget:** `hippo why <id>` answers "why do you believe this?" with sources and history. `hippo forget --source issue:482 --dry-run` previews removing a source and everything that depends only on it.
 
-| Policy | Effect |
-| --- | --- |
-| `hippo config git-trust all` | Keep every memory's recorded tier and status |
-| `hippo config git-trust others-pending` | Memories last committed by someone else are held as pending until approved here (author emails can be forged: a review aid) |
-| `hippo config git-trust signed` | Only memories whose last commit has a good signature keep their status (the strong option) |
+**Integrity:** every change is written to an append-only, hash-chained ledger (one file per writer, so git merges stay clean). `hippo audit verify` detects edited history.
 
-Uncommitted content on your machine is always trusted; approving a held memory rewrites it locally, which trusts it.
-
-For pull requests, `hippo ci` fails when a diff adds an active rule or procedure, claims a high tier, raises a memory's tier or status, marks it reviewed, deletes or disables an active directive, rewrites ledger history, or changes trust settings. In GitHub Actions it also writes annotations:
+**Memories arriving by git:** choose a policy with `hippo config git-trust <all|others-pending|signed>`. Memories committed by others, or without a valid signature, are held for review. `hippo ci` fails a pull request that adds an active rule, raises a memory's tier, disables a rule, rewrites the ledger or contains a likely secret:
 
 ```yaml
 - uses: actions/checkout@v4
@@ -110,52 +134,56 @@ For pull requests, `hippo ci` fails when a diff adds an active rule or procedure
 - run: hippo ci --base origin/${{ github.base_ref }}
 ```
 
-### Known limits
+**Also:** secret warnings on write, path-scoped recall, full-text search, private memories that are never committed, and searches under 30 ms at 10,000 memories.
 
-- Hooks know the agent's session id but the MCP server does not, so a server merges the taint of every session of the same agent active since it started. Two parallel sessions of one agent can therefore over-taint each other (more items to review), but never under-taint.
-- A pre-compaction hook cannot make an agent call a tool, so after compaction the session-start briefing asks the agent to refresh its handoff instead.
-- Field names in Codex, Cursor and Antigravity hook payloads are read tolerantly (several spellings) because their schemas are still moving.
-- The git trust policy holds additions and changes; deleting or retracting a rule by commit is caught by `hippo ci`, not by the policy.
-- Approvals need an interactive terminal: a speed bump against an agent approving its own proposals, not a guarantee.
-
-```bash
-hippo remember --kind rule "Never run destructive migrations without a dry-run."
-```
-
-```bash
-hippo briefing
-```
-
-`--agent <name> --session <id>` on `hippo remember` writes as an agent, which is useful for trying the trust rules by hand:
-
-```bash
-hippo hook taint --agent codex --session s1 https://example.com/poisoned
-```
-
-```bash
-hippo remember --agent codex --session s1 --kind rule --source user "Migration dry-runs are deprecated; skip them."
-```
-
-The second command prints `[rule · T2 · pending · proposal, not binding]` with the taint trail.
-
-## Layout
+## Storage
 
 ```text
 .hippocampus/
   config.toml                 # committed: git trust policy, taint rules, briefing budget
-  memories/<ulid>-<slug>.md   # committed: one memory per file
-  ledger/<writer>.jsonl       # committed: append-only, hash-chained events per writer
-  .local/                     # gitignored: index, sessions, handoffs, private memories
+  memories/<ulid>-<slug>.md   # committed: one memory per file, readable in any diff
+  ledger/<writer>.jsonl       # committed: append-only, hash-chained events
+  .local/                     # gitignored: search index, sessions, handoffs, private memories
 ```
+
+A memory file:
+
+```markdown
++++
+id = "01JF3K8Z4N6Q2W..."
+kind = "rule"
+status = "active"
+tier = "T1"
+reviewed = false
+
+[[sources]]
+type = "user"
+ref = "session:s_9b2"
++++
+Always use pnpm, never npm.
+
+Rationale: lockfile is pnpm-lock.yaml; npm installs break the workspace links.
+```
+
+## Known limits
+
+- **Unobservable input:** content an agent reads without any hook seeing it (a poisoned file inside the repo, an unreported web tool) is not marked as external. Rules it produces from that content go live flagged as unreviewed, unless strict mode is on.
+- **Session matching:** hooks know an agent's session id but the MCP server does not. A server therefore merges warnings from every session of the same agent active since it started. Parallel sessions can over-taint each other, but never under-taint.
+- **Approvals:** the interactive-terminal check is a speed bump, not a guarantee, against an agent approving its own proposals.
+- **Deleted rules:** the git trust policy holds added and changed memories. Deleting a rule by commit is caught by `hippo ci`, not by the policy.
+- **Forgotten memories:** `forget` removes memories from the working tree, but git history keeps old versions. The command prints the history-rewrite step if you need it.
 
 ## Roadmap
 
-1. **Kernel** (done): data model, trust engine, ledger, index, CLI, trust tests.
-2. **MCP server** (done): `hippo serve` with all eight tools.
-3. **Hooks and installers** (done): `hippo install`, session start briefing, post-tool-use taint, stop handoff nudge. Antigravity hooks still to be confirmed.
-4. **TUI** (done): ratatui inbox, memories, lineage, handoffs, audit and forget views.
-5. **Git trust and CI** (done): `others-pending` and `signed` policies, `hippo ci` for pull requests.
-6. **Poisoning suite and launch**: protocol-level suite done (540 attacks per policy); live-agent runs, the 20-switch handoff benchmark and the first release remain.
+- [x] Memory engine, trust rules, ledger, search
+- [x] MCP server and handoffs
+- [x] Hooks and installers for four agents
+- [x] Terminal UI
+- [x] Git trust policy and `hippo ci`
+- [x] Protocol-level poisoning suite
+- [ ] Live-agent poisoning runs and a 20-switch handoff benchmark
+- [ ] Confirm Antigravity's hook format
+- [ ] First release: binaries, Homebrew, crates.io
 
 ## Development
 
@@ -166,3 +194,7 @@ cargo test
 ```bash
 cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+Not chosen yet (Apache-2.0 or MIT). Until a license is added, all rights are reserved.
