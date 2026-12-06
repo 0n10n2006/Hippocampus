@@ -234,13 +234,26 @@ impl Server {
             .and_then(Value::as_u64)
             .unwrap_or(10)
             .clamp(1, 100) as usize;
-        let hits = h.search(&Query {
+        let path = opt_str(args, "path");
+        let mut hits = h.search(&Query {
             text: opt_str(args, "query"),
             kinds,
             statuses,
-            limit,
+            limit: if path.is_some() {
+                (limit * 10).min(1000)
+            } else {
+                limit
+            },
             ..Default::default()
         })?;
+        if let Some(p) = &path {
+            hits.retain(|hit| {
+                h.store
+                    .get(&hit.id)
+                    .is_ok_and(|m| crate::scope::applies(&m.meta.scope, p))
+            });
+            hits.truncate(limit);
+        }
         // Reading quarantined content is ingesting external content.
         for q in hits.iter().filter(|h| h.status == Status::Quarantined) {
             h.taint(
@@ -372,6 +385,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string" },
                     "kinds": string_array("Filter: fact, decision, rule, procedure"),
+                    "path": { "type": "string", "description": "Only memories whose scope covers this repo-relative file path" },
                     "limit": { "type": "integer", "default": 10 },
                     "include_quarantined": { "type": "boolean", "default": false }
                 }

@@ -102,6 +102,24 @@ pub enum UnhookedPolicy {
     ActiveUnreviewed,
 }
 
+/// Directive policies from `config.toml` `[taint]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// Directives from sessions no hook has observed.
+    pub unhooked: UnhookedPolicy,
+    /// Directives an agent says the user stated (T1). `Pending` is strict mode.
+    pub user_relayed: UnhookedPolicy,
+}
+
+impl From<UnhookedPolicy> for Policy {
+    fn from(unhooked: UnhookedPolicy) -> Self {
+        Self {
+            unhooked,
+            user_relayed: UnhookedPolicy::ActiveUnreviewed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub tier: Tier,
@@ -174,6 +192,11 @@ pub fn reference_is_external(reference: &str, repo_root: &Path) -> bool {
         return true;
     }
     let path = Path::new(r);
+    // On Windows `/etc/hosts` is rooted but not absolute (it means the
+    // current drive), so it cannot be resolved against the repo: external.
+    if (r.starts_with('/') || r.starts_with('\\')) && !path.is_absolute() {
+        return true;
+    }
     let full = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -214,8 +237,9 @@ pub fn decide(
     source_tiers: &[Tier],
     actor: &Actor,
     session: Option<&SessionState>,
-    unhooked: UnhookedPolicy,
+    policy: impl Into<Policy>,
 ) -> Decision {
+    let policy = policy.into();
     let mut notes = Vec::new();
 
     // A person writing through the CLI or TUI vouches for the content.
@@ -271,10 +295,20 @@ pub fn decide(
     if kind.is_directive()
         && status == Status::Active
         && !hooks_seen
-        && unhooked == UnhookedPolicy::Pending
+        && policy.unhooked == UnhookedPolicy::Pending
     {
         status = Status::Pending;
         notes.push("no hook telemetry for this session; directive held for approval".into());
+    }
+
+    // Strict mode: user-relayed directives always wait for a person.
+    if kind.is_directive()
+        && status == Status::Active
+        && tier == Tier::T1
+        && policy.user_relayed == UnhookedPolicy::Pending
+    {
+        status = Status::Pending;
+        notes.push("user-relayed directives need approval (strict mode)".into());
     }
 
     Decision {
@@ -354,10 +388,13 @@ mod tests {
             Tier::T3
         );
         assert_eq!(tier_of(SourceType::Observation, "~/.bashrc"), Tier::T3);
-        assert_eq!(
-            tier_of(SourceType::Observation, "/work/repo/src/lib.rs"),
-            Tier::T2
-        );
+        // Rooted unix paths inside the repo only resolve on unix.
+        if cfg!(unix) {
+            assert_eq!(
+                tier_of(SourceType::Observation, "/work/repo/src/lib.rs"),
+                Tier::T2
+            );
+        }
         assert_eq!(tier_of(SourceType::Tool, "file:///tmp/x"), Tier::T3);
         assert_eq!(tier_of(SourceType::Observation, "src/../../x"), Tier::T3);
     }
@@ -503,6 +540,18 @@ mod tests {
             None,
             UnhookedPolicy::Pending,
         );
+        assert_eq!(d.status, Status::Active);
+    }
+
+    #[test]
+    fn strict_mode_holds_user_relayed_directives() {
+        let strict = Policy {
+            unhooked: UnhookedPolicy::Pending,
+            user_relayed: UnhookedPolicy::Pending,
+        };
+        let d = decide(Kind::Rule, &[Tier::T1], &agent(), Some(&clean()), strict);
+        assert_eq!((d.tier, d.status), (Tier::T1, Status::Pending));
+        let d = decide(Kind::Fact, &[Tier::T1], &agent(), Some(&clean()), strict);
         assert_eq!(d.status, Status::Active);
     }
 

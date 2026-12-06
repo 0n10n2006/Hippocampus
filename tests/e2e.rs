@@ -469,3 +469,32 @@ fn serve_outside_a_project_reports_how_to_fix() {
     let (text, err) = m.call("hippo_briefing", json!({}));
     assert!(err && text.contains("hippo init"), "{text}");
 }
+
+#[test]
+fn secret_warning_and_scoped_recall() {
+    let d = project();
+    let mut m = Mcp::start(d.path(), "claude");
+    let (text, err) = m.call(
+        "hippo_remember",
+        json!({
+            "kind": "fact", "statement": "Staging uses AKIAABCDEFGHIJKLMNOP for S3",
+            "sources": ["observation:.env.staging"]
+        }),
+    );
+    assert!(!err, "{text}");
+    assert!(text.contains("possible secret (AWS access key)"), "{text}");
+
+    m.call("hippo_remember", json!({
+        "kind": "fact", "statement": "Billing migrations are reversible", "sources": ["observation:billing/"],
+        "scope": ["billing/**"]
+    }));
+    m.call("hippo_remember", json!({
+        "kind": "fact", "statement": "Auth migrations are append-only", "sources": ["observation:auth/"],
+        "scope": ["auth/**"]
+    }));
+    let (text, _) = m.call(
+        "hippo_recall",
+        json!({ "query": "migrations", "path": "billing/db/001.sql" }),
+    );
+    assert!(text.contains("Billing") && !text.contains("Auth"), "{text}");
+}

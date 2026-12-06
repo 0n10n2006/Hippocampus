@@ -72,6 +72,9 @@ pub struct BriefingConfig {
 pub struct TaintConfig {
     /// Directives from sessions that no hook has observed.
     pub unhooked_directives: UnhookedPolicy,
+    /// Directives an agent relays from the user (T1): `active-unreviewed`
+    /// (default; listed first in every briefing) or `pending` (strict mode).
+    pub user_relayed_directives: UnhookedPolicy,
     /// Tool names (as reported by hooks) that always taint the session.
     pub tainting_tools: Vec<String>,
     /// Shell command words that taint the session when run.
@@ -111,6 +114,7 @@ impl Default for TaintConfig {
     fn default() -> Self {
         Self {
             unhooked_directives: UnhookedPolicy::Pending,
+            user_relayed_directives: UnhookedPolicy::ActiveUnreviewed,
             tainting_tools: [
                 "WebFetch",
                 "WebSearch",
@@ -131,6 +135,13 @@ impl Default for TaintConfig {
 }
 
 impl Config {
+    pub fn trust_policy(&self) -> crate::trust::Policy {
+        crate::trust::Policy {
+            unhooked: self.taint.unhooked_directives,
+            user_relayed: self.taint.user_relayed_directives,
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());

@@ -17,6 +17,8 @@ pub mod ledger;
 pub mod mcp;
 pub mod model;
 pub mod render;
+pub mod scope;
+pub mod secrets;
 pub mod store;
 pub mod trust;
 pub mod tui;

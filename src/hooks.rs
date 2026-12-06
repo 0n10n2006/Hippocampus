@@ -460,11 +460,12 @@ mod tests {
             .is_some()
         );
         assert!(
-            c(
-                p,
-                json!({"tool_name": "Read", "tool_input": {"file_path": "/work/repo/src/a.rs"}})
-            )
-            .is_none()
+            !cfg!(unix)
+                || c(
+                    p,
+                    json!({"tool_name": "Read", "tool_input": {"file_path": "/work/repo/src/a.rs"}})
+                )
+                .is_none()
         );
         assert!(
             c(
@@ -527,11 +528,12 @@ mod tests {
             .is_some()
         );
         assert!(
-            c(
-                Event::BeforeReadFile,
-                json!({"file_path": "/work/repo/README.md"})
-            )
-            .is_none()
+            !cfg!(unix)
+                || c(
+                    Event::BeforeReadFile,
+                    json!({"file_path": "/work/repo/README.md"})
+                )
+                .is_none()
         );
     }
 

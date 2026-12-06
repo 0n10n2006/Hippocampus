@@ -77,6 +77,13 @@ pub struct ForgetPlan {
     pub trimmed: Vec<(String, Vec<String>)>,
 }
 
+#[derive(Debug)]
+pub struct MigrateReport {
+    pub total: usize,
+    pub upgraded: Vec<(PathBuf, u32)>,
+    pub errors: Vec<LoadError>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Lineage {
     pub memory: Memory,
@@ -118,7 +125,7 @@ impl Hippo {
 
     /// Find `.hippocampus/` in `start` or any parent.
     pub fn discover(start: &Path) -> Result<Self> {
-        let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+        let start = simplify(start.canonicalize().unwrap_or_else(|_| start.to_path_buf()));
         for dir in start.ancestors() {
             if dir.join(DIR_NAME).is_dir() {
                 return Self::open(dir);
@@ -530,8 +537,17 @@ impl Hippo {
             &tiers,
             actor,
             session,
-            self.config.taint.unhooked_directives,
+            self.config.trust_policy(),
         );
+
+        let mut notes = decision.notes;
+        let secrets = crate::secrets::detect(&format!("{statement}\n{}", input.rationale));
+        if !secrets.is_empty() {
+            notes.push(format!(
+                "warning: possible secret ({}); retract it or make it private, and rotate the secret if it was committed",
+                secrets.join(", ")
+            ));
+        }
 
         let mut supersedes = Vec::new();
         for id in &input.supersedes {
@@ -565,7 +581,7 @@ impl Hippo {
                 sources,
                 derived_from,
                 supersedes,
-                notes: decision.notes,
+                notes,
             },
             statement,
             rationale: input.rationale.trim().to_string(),
@@ -1008,10 +1024,46 @@ impl Hippo {
         ))
     }
 
+    // --------------------------------------------------------------- migrate
+
+    /// Rewrite memory files written in an older format. Format 1 is the only
+    /// format so far, so this is the hook future migrations plug into.
+    pub fn migrate(&self, check_only: bool) -> Result<MigrateReport> {
+        let (loaded, errors) = self.store.load_all()?;
+        let mut report = MigrateReport {
+            total: loaded.len() + errors.len(),
+            upgraded: vec![],
+            errors,
+        };
+        for l in loaded {
+            let from = l.memory.meta.format;
+            if from >= FORMAT_VERSION {
+                continue;
+            }
+            if !check_only {
+                let mut m = l.memory;
+                m.meta.format = FORMAT_VERSION;
+                self.store.put(&m)?;
+            }
+            report.upgraded.push((l.path, from));
+        }
+        Ok(report)
+    }
+
     // ----------------------------------------------------------------- audit
 
     pub fn audit_verify(&self) -> Result<Vec<ChainReport>> {
         self.ledger.verify()
+    }
+}
+
+/// Strip Windows' `\\?\` verbatim prefix from canonical paths (git and
+/// many tools reject it). No-op elsewhere and for UNC paths.
+pub fn simplify(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest.to_string()),
+        _ => p,
     }
 }
 

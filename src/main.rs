@@ -37,6 +37,9 @@ enum Cmd {
     /// Full-text search.
     Search {
         query: Vec<String>,
+        /// Only memories whose scope covers this repo-relative path.
+        #[arg(long)]
+        path: Option<String>,
         #[command(flatten)]
         filters: Filters,
     },
@@ -99,6 +102,12 @@ enum Cmd {
     },
     /// Rebuild the local search index from the memory files.
     Reindex,
+    /// Upgrade memory files to the current file format.
+    Migrate {
+        /// Only report; exit non-zero if any file needs migrating.
+        #[arg(long)]
+        check: bool,
+    },
     /// Review gate for pull requests: exit non-zero when a diff adds or changes
     /// directives, raises a memory's tier or status, or rewrites the ledger.
     Ci {
@@ -142,6 +151,20 @@ enum Cmd {
 enum AuditCmd {
     /// Check every writer's hash chain.
     Verify,
+    /// List ledger events, newest first.
+    Log {
+        /// Only events whose actor contains this (agent name or human:<name>).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only events from this session id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Only this memory (id prefix).
+        #[arg(long)]
+        memory: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -316,9 +339,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
         }
-        Cmd::Search { query, filters } => {
+        Cmd::Search {
+            query,
+            path,
+            filters,
+        } => {
             let h = open(&cli.dir)?;
-            print_hits(&h.search(&filters.query(Some(query.join(" "))))?);
+            let mut hits = h.search(&filters.query(Some(query.join(" "))))?;
+            if let Some(p) = &path {
+                hits.retain(|hit| {
+                    h.store
+                        .get(&hit.id)
+                        .is_ok_and(|m| hippocampus::scope::applies(&m.meta.scope, p))
+                });
+            }
+            print_hits(&hits);
         }
         Cmd::Show { id } => {
             let h = open(&cli.dir)?;
@@ -432,6 +467,61 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Cmd::Audit {
+            cmd:
+                AuditCmd::Log {
+                    agent,
+                    session,
+                    memory,
+                    limit,
+                },
+        } => {
+            let h = open(&cli.dir)?;
+            let memory = memory.map(|m| m.to_ascii_uppercase());
+            let mut events = h.ledger.all_events()?;
+            events.reverse();
+            let mut shown = 0;
+            for (writer, e) in events {
+                let actor = &e.body.actor;
+                if agent.as_ref().is_some_and(|a| !actor.contains(a.as_str()))
+                    || session
+                        .as_ref()
+                        .is_some_and(|s| !actor.ends_with(&format!(":{s}")))
+                    || memory.as_ref().is_some_and(|m| {
+                        !e.body
+                            .memory_id
+                            .as_deref()
+                            .unwrap_or("")
+                            .starts_with(m.as_str())
+                    })
+                {
+                    continue;
+                }
+                let detail = e
+                    .body
+                    .detail
+                    .as_ref()
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                println!(
+                    "{}  {:<10} {:<26} {:<28} {} [{}#{}]",
+                    e.body.ts,
+                    format!("{:?}", e.body.op).to_lowercase(),
+                    e.body.memory_id.as_deref().unwrap_or("-"),
+                    actor,
+                    detail,
+                    writer,
+                    e.body.seq
+                );
+                shown += 1;
+                if shown >= limit {
+                    break;
+                }
+            }
+            if shown == 0 {
+                println!("No matching events.");
+            }
+        }
+        Cmd::Audit {
             cmd: AuditCmd::Verify,
         } => {
             let h = open(&cli.dir)?;
@@ -539,6 +629,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("Comparing .hippocampus/ between {base} and {head}\n");
             let findings = hippocampus::ci::check(&root, &base, &head)?;
             if !hippocampus::ci::report(&findings) {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Cmd::Migrate { check } => {
+            let h = open(&cli.dir)?;
+            let report = h.migrate(check)?;
+            for (path, from) in &report.upgraded {
+                println!(
+                    "{} format {from} → {}",
+                    path.display(),
+                    hippocampus::model::FORMAT_VERSION
+                );
+            }
+            for e in &report.errors {
+                println!("skipped {}: {}", e.path.display(), e.error);
+            }
+            println!(
+                "{} memory files; {} {}; current format is {}.",
+                report.total,
+                report.upgraded.len(),
+                if check { "need migrating" } else { "migrated" },
+                hippocampus::model::FORMAT_VERSION
+            );
+            if check && !report.upgraded.is_empty() {
                 return Ok(ExitCode::FAILURE);
             }
         }

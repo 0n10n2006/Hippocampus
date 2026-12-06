@@ -161,6 +161,13 @@ fn check_memory(
                 } else {
                     out.push(note(path, format!("adds {}", describe(&m))));
                 }
+                let secrets = crate::secrets::detect(&m.content());
+                if !secrets.is_empty() {
+                    out.push(review(
+                        path,
+                        format!("possible secret in memory ({})", secrets.join(", ")),
+                    ));
+                }
                 if unsupported_tier(&m) {
                     out.push(review(
                         path,

@@ -5,6 +5,9 @@ edition = "2024"
 description = "Shared, poison-resistant project memory for coding agents"
 repository = "https://github.com/0n10n2006/Hippocampus"
 rust-version = "1.89"
+readme = "README.md"
+keywords = ["mcp", "agents", "memory", "security", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "hippo"
