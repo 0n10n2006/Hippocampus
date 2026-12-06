@@ -1,0 +1,20 @@
+//! Hippocampus: one shared, poison-resistant memory per project for every
+//! coding agent.
+//!
+//! Trust comes from where a memory's content came from, never from what it
+//! says. See [`trust`] for the rules and [`hippo::Hippo`] for the single
+//! write path that enforces them.
+
+pub mod config;
+pub mod hash;
+pub mod hippo;
+pub mod index;
+pub mod ledger;
+pub mod model;
+pub mod render;
+pub mod store;
+pub mod trust;
+
+pub use hippo::{ForgetPlan, ForgetTarget, Handoff, Hippo, RememberInput};
+pub use model::{Kind, Memory, Source, SourceType, Status, Tier, Visibility};
+pub use trust::Actor;

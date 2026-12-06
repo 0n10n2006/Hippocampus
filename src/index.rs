@@ -1,0 +1,294 @@
+//! Disposable SQLite index (FTS5 full-text search + filters) over the memory
+//! files. It is rebuilt whenever the files change, and can be deleted at any
+//! time: `hippo reindex` or the next query rebuilds it.
+
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::hash::sha256_hex;
+use crate::model::{Kind, Status, Tier};
+use crate::store::{LoadError, Store};
+
+const SCHEMA_VERSION: &str = "1";
+
+pub struct Index {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Query {
+    pub text: Option<String>,
+    pub kinds: Vec<Kind>,
+    pub statuses: Vec<Status>,
+    pub max_tier: Option<Tier>,
+    pub agent: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub id: String,
+    pub kind: Kind,
+    pub status: Status,
+    pub tier: Tier,
+    pub reviewed: bool,
+    pub created_at: String,
+    pub agent: String,
+    pub statement: String,
+}
+
+impl Index {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let conn = match Self::try_open(path) {
+            Ok(c) => c,
+            Err(_) => {
+                // A corrupt index is just a cache: delete and start over.
+                let _ = fs::remove_file(path);
+                Self::try_open(path)?
+            }
+        };
+        Ok(Self { conn })
+    }
+
+    fn try_open(path: &Path) -> Result<Connection> {
+        let conn =
+            Connection::open(path).with_context(|| format!("opening index {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        let version: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if version.as_deref() != Some(SCHEMA_VERSION) {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS memories;
+                 DROP TABLE IF EXISTS memories_fts;
+                 DROP TABLE IF EXISTS errors;
+                 CREATE TABLE memories (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, tier TEXT NOT NULL,
+                    reviewed INTEGER NOT NULL, visibility TEXT NOT NULL, created_at TEXT NOT NULL,
+                    agent TEXT NOT NULL, session TEXT NOT NULL, statement TEXT NOT NULL,
+                    rationale TEXT NOT NULL, tags TEXT NOT NULL, path TEXT NOT NULL);
+                 CREATE INDEX memories_status ON memories(status, kind);
+                 CREATE VIRTUAL TABLE memories_fts USING fts5(
+                    id UNINDEXED, statement, rationale, tags, tokenize='porter unicode61');
+                 CREATE TABLE errors (path TEXT NOT NULL, error TEXT NOT NULL);
+                 DELETE FROM meta;",
+            )?;
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema', ?1)",
+                [SCHEMA_VERSION],
+            )?;
+        }
+        Ok(conn)
+    }
+
+    /// Cheap fingerprint of the memory files: names, sizes and mtimes.
+    fn fingerprint(store: &Store) -> Result<String> {
+        let mut acc = String::new();
+        for p in store.paths()? {
+            let md = fs::metadata(&p)?;
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos());
+            acc.push_str(&format!("{}|{}|{:?}\n", p.display(), md.len(), mtime));
+        }
+        Ok(sha256_hex(acc.as_bytes()))
+    }
+
+    /// Rebuild if the files changed since the last build. Returns the load
+    /// errors recorded at the last build.
+    pub fn sync(&mut self, store: &Store) -> Result<Vec<LoadError>> {
+        let fp = Self::fingerprint(store)?;
+        let current: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key='fingerprint'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if current.as_deref() != Some(fp.as_str()) {
+            self.rebuild_with(store, &fp)?;
+        }
+        self.errors()
+    }
+
+    pub fn rebuild(&mut self, store: &Store) -> Result<Vec<LoadError>> {
+        let fp = Self::fingerprint(store)?;
+        self.rebuild_with(store, &fp)?;
+        self.errors()
+    }
+
+    fn rebuild_with(&mut self, store: &Store, fp: &str) -> Result<()> {
+        let (loaded, errors) = store.load_all()?;
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("DELETE FROM memories; DELETE FROM memories_fts; DELETE FROM errors;")?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO memories (id, kind, status, tier, reviewed, visibility, created_at, agent, session,
+                                       statement, rationale, tags, path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            let mut fts = tx.prepare(
+                "INSERT INTO memories_fts (id, statement, rationale, tags) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for l in &loaded {
+                let m = &l.memory.meta;
+                let tags = m.tags.join(" ");
+                ins.execute(params![
+                    m.id,
+                    m.kind.as_str(),
+                    m.status.as_str(),
+                    m.tier.as_str(),
+                    m.reviewed,
+                    format!("{:?}", m.visibility).to_lowercase(),
+                    m.created_at,
+                    m.created_by.agent,
+                    m.created_by.session,
+                    l.memory.statement,
+                    l.memory.rationale,
+                    tags,
+                    l.path.display().to_string(),
+                ])?;
+                fts.execute(params![m.id, l.memory.statement, l.memory.rationale, tags])?;
+            }
+            let mut err = tx.prepare("INSERT INTO errors (path, error) VALUES (?1, ?2)")?;
+            for e in &errors {
+                err.execute(params![e.path.display().to_string(), e.error])?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('fingerprint', ?1)",
+            [fp],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn errors(&self) -> Result<Vec<LoadError>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, error FROM errors ORDER BY path")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LoadError {
+                path: r.get::<_, String>(0)?.into(),
+                error: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn search(&self, q: &Query) -> Result<Vec<Hit>> {
+        let mut sql = String::from(
+            "SELECT m.id, m.kind, m.status, m.tier, m.reviewed, m.created_at, m.agent, m.statement FROM memories m",
+        );
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<String> = Vec::new();
+        let fts = q.text.as_deref().map(fts_query).filter(|s| !s.is_empty());
+        if let Some(f) = &fts {
+            sql.push_str(" JOIN memories_fts f ON f.id = m.id");
+            args.push(f.clone());
+            clauses.push(format!("memories_fts MATCH ?{}", args.len()));
+        }
+        if !q.kinds.is_empty() {
+            let list: Vec<String> = q
+                .kinds
+                .iter()
+                .map(|k| format!("'{}'", k.as_str()))
+                .collect();
+            clauses.push(format!("m.kind IN ({})", list.join(",")));
+        }
+        if !q.statuses.is_empty() {
+            let list: Vec<String> = q
+                .statuses
+                .iter()
+                .map(|s| format!("'{}'", s.as_str()))
+                .collect();
+            clauses.push(format!("m.status IN ({})", list.join(",")));
+        }
+        if let Some(t) = q.max_tier {
+            clauses.push(format!("m.tier <= '{}'", t.as_str()));
+        }
+        if let Some(a) = &q.agent {
+            args.push(a.clone());
+            clauses.push(format!("m.agent = ?{}", args.len()));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        if fts.is_some() {
+            sql.push_str(" ORDER BY bm25(memories_fts), m.created_at DESC");
+        } else {
+            sql.push_str(" ORDER BY m.created_at DESC, m.id DESC");
+        }
+        let limit = if q.limit == 0 { 20 } else { q.limit };
+        sql.push_str(&format!(" LIMIT {limit}"));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, kind, status, tier, reviewed, created_at, agent, statement) = row?;
+            out.push(Hit {
+                id,
+                kind: kind.parse()?,
+                status: status.parse()?,
+                tier: tier.parse()?,
+                reviewed,
+                created_at,
+                agent,
+                statement,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Turn free text into a safe FTS5 query: each word quoted, OR-ed together,
+/// so user input can never be parsed as FTS syntax.
+fn fts_query(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{w}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fts_query_is_quoted() {
+        assert_eq!(
+            fts_query("pnpm NEAR(npm) \"x"),
+            "\"pnpm\" OR \"NEAR\" OR \"npm\" OR \"x\""
+        );
+        assert_eq!(fts_query("  -- "), "");
+    }
+}
