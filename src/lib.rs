@@ -8,8 +8,11 @@
 pub mod config;
 pub mod hash;
 pub mod hippo;
+pub mod hooks;
 pub mod index;
+pub mod install;
 pub mod ledger;
+pub mod mcp;
 pub mod model;
 pub mod render;
 pub mod store;

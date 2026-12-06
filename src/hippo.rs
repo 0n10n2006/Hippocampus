@@ -108,6 +108,8 @@ pub struct Handoff {
     pub session: String,
     #[serde(default)]
     pub saved_at: String,
+    #[serde(default)]
+    pub saved_unix: i64,
 }
 
 impl Hippo {
@@ -294,18 +296,41 @@ impl Hippo {
         )
     }
 
-    /// Record that a hook observed this session (taint tracking is live).
-    pub fn session_seen(&self, agent: &str, session: &str) -> Result<SessionState> {
-        let mut s = self.session(session)?.unwrap_or_else(|| SessionState {
+    fn load_or_new_session(&self, agent: &str, session: &str) -> Result<SessionState> {
+        let now = unix_now();
+        Ok(self.session(session)?.unwrap_or_else(|| SessionState {
             session: session.to_string(),
             agent: agent.to_string(),
+            first_seen: now,
             ..Default::default()
-        });
-        if !s.hooks_seen {
-            s.hooks_seen = true;
-            self.put_session(&s)?;
-        }
+        }))
+    }
+
+    /// Record activity for a session. `hooked` means the event came from an
+    /// agent hook, so taint tracking is in effect for it.
+    pub fn touch_session(&self, agent: &str, session: &str, hooked: bool) -> Result<SessionState> {
+        let mut s = self.load_or_new_session(agent, session)?;
+        s.hooks_seen |= hooked;
+        s.last_seen = unix_now();
+        self.put_session(&s)?;
         Ok(s)
+    }
+
+    /// Record that a hook observed this session (taint tracking is live).
+    pub fn session_seen(&self, agent: &str, session: &str) -> Result<SessionState> {
+        self.touch_session(agent, session, true)
+    }
+
+    pub fn count_tool_call(&self, s: &SessionState) -> Result<()> {
+        let mut s = self.session(&s.session)?.unwrap_or_else(|| s.clone());
+        s.tool_calls = s.tool_calls.saturating_add(1);
+        self.put_session(&s)
+    }
+
+    pub fn mark_stop_nudged(&self, s: &SessionState) -> Result<()> {
+        let mut s = s.clone();
+        s.stop_nudged = true;
+        self.put_session(&s)
     }
 
     /// Mark a session as having ingested external content.
@@ -317,17 +342,13 @@ impl Hippo {
         via: &str,
         from_hook: bool,
     ) -> Result<SessionState> {
-        let mut s = self.session(session)?.unwrap_or_else(|| SessionState {
-            session: session.to_string(),
-            agent: agent.to_string(),
-            ..Default::default()
-        });
-        if from_hook {
-            s.hooks_seen = true;
-        }
+        let mut s = self.load_or_new_session(agent, session)?;
+        s.hooks_seen |= from_hook;
+        s.last_seen = unix_now();
         let first_for_ref = !s.taint.iter().any(|t| t.reference == reference);
         s.taint.push(TaintEvent {
             ts: now(),
+            at: s.last_seen,
             reference: reference.to_string(),
             via: via.to_string(),
         });
@@ -350,9 +371,61 @@ impl Hippo {
         Ok(s)
     }
 
+    /// The trust view for an MCP server process serving `agent`.
+    ///
+    /// Hooks know the agent's session id but the MCP server does not, so the
+    /// server cannot pick out its own session. Instead it merges every
+    /// session of the same agent active since `since` (unix seconds): taint
+    /// from any of them applies. This can over-taint when two sessions of one
+    /// agent run at once, which costs a review, but it never under-taints.
+    pub fn agent_view(&self, agent: &str, own_session: &str, since: i64) -> Result<SessionState> {
+        let mut view = SessionState {
+            session: own_session.to_string(),
+            agent: agent.to_string(),
+            ..Default::default()
+        };
+        let dir = self.local_dir().join("sessions");
+        if !dir.exists() {
+            return Ok(view);
+        }
+        for entry in fs::read_dir(&dir)? {
+            let p = entry?.path();
+            if p.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(s) = serde_json::from_str::<SessionState>(&text) else {
+                continue;
+            };
+            if s.agent != agent || (s.last_seen < since && s.session != own_session) {
+                continue;
+            }
+            view.hooks_seen |= s.hooks_seen;
+            view.taint.extend(s.taint);
+        }
+        view.taint.sort_by_key(|t| t.at);
+        Ok(view)
+    }
+
     // -------------------------------------------------------------- remember
 
     pub fn remember(&self, actor: &Actor, input: RememberInput) -> Result<Memory> {
+        let session = match actor {
+            Actor::Agent { session, .. } => self.session(session)?,
+            Actor::Human(_) => None,
+        };
+        self.remember_in(actor, input, session.as_ref())
+    }
+
+    /// Remember with an explicit session view (used by the MCP server).
+    pub fn remember_in(
+        &self,
+        actor: &Actor,
+        input: RememberInput,
+        session: Option<&SessionState>,
+    ) -> Result<Memory> {
         let statement = input.statement.trim().to_string();
         if statement.is_empty() {
             bail!("statement must not be empty");
@@ -363,11 +436,6 @@ impl Hippo {
                 statement.len()
             );
         }
-
-        let session = match actor {
-            Actor::Agent { session, .. } => self.session(session)?,
-            Actor::Human(_) => None,
-        };
 
         // Split memory sources into lineage; resolve every source's tier.
         let mut sources = Vec::new();
@@ -396,7 +464,7 @@ impl Hippo {
             input.kind,
             &tiers,
             actor,
-            session.as_ref(),
+            session,
             self.config.taint.unhooked_directives,
         );
 
@@ -795,6 +863,7 @@ impl Hippo {
             h.agent = actor.display();
         }
         h.saved_at = now();
+        h.saved_unix = unix_now();
         let path = self.handoff_file(&h.branch);
         if path.exists() {
             let hist = self
@@ -860,6 +929,10 @@ fn branch_file_name(branch: &str) -> String {
         .collect();
     let s = s.trim_start_matches('.').to_string();
     if s.is_empty() { "default".into() } else { s }
+}
+
+pub fn unix_now() -> i64 {
+    chrono::Utc::now().timestamp()
 }
 
 /// Current git branch, read from `.git/HEAD` without running git.

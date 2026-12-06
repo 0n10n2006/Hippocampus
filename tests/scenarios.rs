@@ -336,6 +336,7 @@ fn handoff_round_trip_and_history() {
         agent: String::new(),
         session: String::new(),
         saved_at: String::new(),
+        saved_unix: 0,
     };
     h.save_handoff(&claude, first.clone()).unwrap();
     let loaded = h.load_handoff(Some("feature/auth")).unwrap().unwrap();
@@ -482,4 +483,58 @@ fn id_prefixes_resolve() {
     let got = h.get(&m.id()[..20].to_lowercase()).unwrap();
     assert_eq!(got.id(), m.id());
     assert!(h.get("01").is_err());
+}
+
+/// Files written by git (not through Hippocampus) are picked up: new files
+/// change the directory, and `reindex` catches anything edited in place.
+#[test]
+fn index_notices_files_written_outside_hippocampus() {
+    let (_d, h) = setup();
+    let m = h
+        .remember(
+            &human(),
+            RememberInput::new(Kind::Fact, "Original statement alpha"),
+        )
+        .unwrap();
+    assert_eq!(
+        h.search(&Query {
+            text: Some("alpha".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len(),
+        1
+    );
+
+    let mut other = m.clone();
+    other.meta.id = hippocampus::model::new_id();
+    other.statement = "Pulled from a teammate gamma".into();
+    fs::write(
+        h.store.shared_dir.join(other.file_name()),
+        other.to_file_string().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        h.search(&Query {
+            text: Some("gamma".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len(),
+        1
+    );
+
+    let path = h.store.find_path(m.id()).unwrap().unwrap();
+    let edited = fs::read_to_string(&path).unwrap().replace("alpha", "delta");
+    fs::write(&path, edited).unwrap();
+    h.reindex().unwrap();
+    assert_eq!(
+        h.search(&Query {
+            text: Some("delta".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len(),
+        1
+    );
 }

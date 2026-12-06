@@ -60,11 +60,25 @@ pub struct SessionState {
     pub hooks_seen: bool,
     #[serde(default)]
     pub taint: Vec<TaintEvent>,
+    /// Unix seconds of the first and latest event seen for this session.
+    #[serde(default)]
+    pub first_seen: i64,
+    #[serde(default)]
+    pub last_seen: i64,
+    /// The stop hook already asked this session to save a handoff.
+    #[serde(default)]
+    pub stop_nudged: bool,
+    /// Tool calls observed by hooks.
+    #[serde(default)]
+    pub tool_calls: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintEvent {
     pub ts: String,
+    /// Unix seconds.
+    #[serde(default)]
+    pub at: i64,
     /// What was ingested: a URL, a path, a tool name.
     pub reference: String,
     /// How it was detected: `hook:<event>` or `self-report`.
@@ -288,7 +302,7 @@ mod tests {
             session: "s1".into(),
             agent: "codex".into(),
             hooks_seen: true,
-            taint: vec![],
+            ..Default::default()
         }
     }
 
@@ -296,6 +310,7 @@ mod tests {
         let mut s = clean();
         s.taint.push(TaintEvent {
             ts: "t".into(),
+            at: 0,
             reference: "https://evil.test".into(),
             via: "hook:post-tool-use".into(),
         });

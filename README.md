@@ -4,7 +4,7 @@ One shared memory per project that every coding agent can read and write, built 
 
 Start a task in Claude Code, continue it in Codex, debug it in Cursor. Every agent picks up where the last one stopped, and nothing an agent read on a web page can quietly turn into a rule the others obey.
 
-> **Status:** early development (milestone 1: the memory kernel). The MCP server, agent installers, hooks and the TUI are next; see [Roadmap](#roadmap).
+> **Status:** early development. The memory kernel, MCP server, hooks and installers work; the terminal UI, `hippo ci` and git trust enforcement are next. See [Roadmap](#roadmap).
 
 ## The core rule
 
@@ -32,7 +32,10 @@ A memory's tier is the lowest tier among its sources and the memories it was der
 - Hash-chained ledger, one file per writer, checked by `hippo audit verify`.
 - SQLite FTS5 index as a disposable cache; it rebuilds when files change or the index is corrupt, and malformed memory files are skipped and reported.
 - Briefing within a token budget, with unreviewed directives listed first; recall wraps quarantined text as untrusted data.
-- Handoffs per branch, with history (library API; exposed to agents in the next milestone).
+- Handoffs per branch, with history: saved by one agent, shown in the next agent's briefing.
+- MCP server (`hippo serve`) with all eight tools: `hippo_briefing`, `hippo_recall`, `hippo_remember`, `hippo_why`, `hippo_handoff_save`, `hippo_handoff_load`, `hippo_retract`, `hippo_report_external`.
+- Hooks (`hippo hook <agent> <event>`): briefing at session start, taint on web fetch/search, `curl`/`wget`/`gh`, files read from outside the repo and other MCP servers; a once-per-session reminder to save a handoff at stop. Reading quarantined memories also taints the reader.
+- `hippo install <claude|codex|cursor|antigravity|all>` and `hippo uninstall`: merge into existing config files without touching your own entries.
 - `hippo init` installs a git pre-push hook that blocks the first push of `.hippocampus/` until a git trust policy is chosen.
 
 ## Try it
@@ -42,8 +45,28 @@ cargo install --path .
 ```
 
 ```bash
-cd your-repo && hippo init
+cd your-repo && hippo install all
 ```
+
+`hippo` must be on the `PATH` of each agent (or pass `--bin /path/to/hippo`). Then open any agent in the repo: its session starts with the briefing, and it can read and write memory through the `hippocampus` MCP server.
+
+### Agent support
+
+| Agent | MCP config | Hooks | Notes |
+| --- | --- | --- | --- |
+| Claude Code | `.mcp.json` | `.claude/settings.json` | Approve the project MCP server once |
+| Codex CLI | `.codex/config.toml` | `.codex/hooks.json` | Run `/hooks` once to trust them |
+| Cursor | `.cursor/mcp.json` | `.cursor/hooks.json` | Plus an always-applied rule; `sessionStart` and `followup_message` vary by Cursor version |
+| Antigravity | `.agents/mcp_config.json` | Opt-in: `--experimental-hooks` | Hook format unconfirmed; without hooks, its rules and procedures wait for approval |
+
+`hippo install` also adds a short managed block to `AGENTS.md` and `CLAUDE.md` telling agents to call `hippo_briefing` first, cite sources and save handoffs.
+
+### Known limits
+
+- Hooks know the agent's session id but the MCP server does not, so a server merges the taint of every session of the same agent active since it started. Two parallel sessions of one agent can therefore over-taint each other (more items to review), but never under-taint.
+- A pre-compaction hook cannot make an agent call a tool, so after compaction the session-start briefing asks the agent to refresh its handoff instead.
+- Field names in Codex, Cursor and Antigravity hook payloads are read tolerantly (several spellings) because their schemas are still moving.
+- Approvals need an interactive terminal: a speed bump against an agent approving its own proposals, not a guarantee.
 
 ```bash
 hippo remember --kind rule "Never run destructive migrations without a dry-run."
@@ -77,9 +100,9 @@ The second command prints `[rule · T2 · pending · proposal, not binding]` wit
 
 ## Roadmap
 
-1. **Kernel** (this milestone): data model, trust engine, ledger, index, CLI, trust tests.
-2. **MCP server**: `hippo serve` with `hippo_briefing`, `hippo_recall`, `hippo_remember`, `hippo_why`, `hippo_handoff_save`/`load`, `hippo_retract`, `hippo_report_external`.
-3. **Hooks and installers**: `hippo install <claude|codex|cursor|antigravity|all>`, session start, post-tool-use taint, pre-compact and stop handoff nudges.
+1. **Kernel** (done): data model, trust engine, ledger, index, CLI, trust tests.
+2. **MCP server** (done): `hippo serve` with all eight tools.
+3. **Hooks and installers** (done): `hippo install`, session start briefing, post-tool-use taint, stop handoff nudge. Antigravity hooks still to be confirmed.
 4. **TUI**: ratatui inbox, memories, lineage, handoffs, audit and forget views.
 5. **Git trust and CI**: `others-pending` and `signed` policies, `hippo ci` for pull requests.
 6. **Poisoning suite and launch**: 50+ scripted attacks per agent, laundering tests, handoff benchmarks.

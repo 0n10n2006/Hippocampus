@@ -97,7 +97,30 @@ enum Cmd {
     },
     /// Rebuild the local search index from the memory files.
     Reindex,
-    /// Hook entry points, called by agents and git.
+    /// Run the MCP server over stdio (launched by agents).
+    Serve {
+        /// Which agent launched this server (claude, codex, cursor, antigravity).
+        #[arg(long, default_value = "unknown")]
+        agent: String,
+    },
+    /// Configure agents: MCP server, hooks and instructions.
+    Install {
+        /// claude, codex, cursor, antigravity or all.
+        #[arg(required = true)]
+        agents: Vec<String>,
+        /// Command agents use to run hippo.
+        #[arg(long, default_value = "hippo")]
+        bin: String,
+        /// Also install hooks whose format is not yet confirmed (Antigravity).
+        #[arg(long)]
+        experimental_hooks: bool,
+    },
+    /// Remove what `hippo install` added.
+    Uninstall {
+        #[arg(required = true)]
+        agents: Vec<String>,
+    },
+    /// Hook entry points, called by agents (`hippo hook <agent> <event>`) and git.
     Hook {
         #[command(subcommand)]
         cmd: HookCmd,
@@ -130,6 +153,9 @@ enum HookCmd {
         session: String,
         reference: String,
     },
+    /// `hippo hook <agent> <event>`, with the agent's JSON payload on stdin.
+    #[command(external_subcommand)]
+    Agent(Vec<String>),
 }
 
 #[derive(Args)]
@@ -269,8 +295,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::List(f) => {
             let h = open(&cli.dir)?;
-            print_hits(&h.search(&f.query(None))?);
-            report_load_errors(&h)?;
+            let idx = h.index()?;
+            print_hits(&idx.search(&f.query(None))?);
+            for e in idx.errors()? {
+                eprintln!(
+                    "warning: skipped malformed memory file {}: {}",
+                    e.path.display(),
+                    e.error
+                );
+            }
         }
         Cmd::Search { query, filters } => {
             let h = open(&cli.dir)?;
@@ -419,6 +452,70 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ConfigCmd::Show => print!("{}", toml::to_string_pretty(&h.config)?),
             }
         }
+        Cmd::Serve { agent } => {
+            let cwd = std::env::current_dir()?;
+            let root = match &cli.dir {
+                Some(d) => d.clone(),
+                None => Hippo::discover(&cwd).map(|h| h.root).unwrap_or(cwd),
+            };
+            let mut server = hippocampus::mcp::Server::new(root, &agent);
+            let stdin = std::io::stdin();
+            server.run(stdin.lock(), std::io::stdout().lock())?;
+        }
+        Cmd::Install {
+            agents,
+            bin,
+            experimental_hooks,
+        } => {
+            let root = project_root(&cli.dir)?;
+            if Hippo::discover(&root).is_err() {
+                Hippo::init(&root)?;
+                println!("Initialized {}", root.join(".hippocampus").display());
+                if let Ok(Some(p)) = install_pre_push(&root) {
+                    println!("Installed git pre-push hook at {}", p.display());
+                }
+            }
+            let opts = hippocampus::install::Options {
+                bin,
+                experimental_hooks,
+            };
+            for agent in parse_agents(&agents)? {
+                println!("{}:", agent.as_str());
+                for c in hippocampus::install::install(&root, agent, &opts)? {
+                    println!(
+                        "  {}  {}",
+                        c.path.strip_prefix(&root).unwrap_or(&c.path).display(),
+                        c.what
+                    );
+                }
+                match agent {
+                    hippocampus::hooks::Agent::Codex => {
+                        println!("  note: open Codex and run /hooks once to trust the new hooks.")
+                    }
+                    hippocampus::hooks::Agent::Claude => {
+                        println!("  note: Claude Code asks once to approve the project MCP server.")
+                    }
+                    hippocampus::hooks::Agent::Antigravity if !opts.experimental_hooks => println!(
+                        "  note: no hooks installed (format unconfirmed); directives from Antigravity wait for approval. \
+                         Use --experimental-hooks to try them."
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        Cmd::Uninstall { agents } => {
+            let root = project_root(&cli.dir)?;
+            for agent in parse_agents(&agents)? {
+                println!("{}:", agent.as_str());
+                for c in hippocampus::install::uninstall(&root, agent)? {
+                    println!(
+                        "  {}  {}",
+                        c.path.strip_prefix(&root).unwrap_or(&c.path).display(),
+                        c.what
+                    );
+                }
+            }
+        }
         Cmd::Reindex => {
             let h = open(&cli.dir)?;
             let errors = h.reindex()?;
@@ -430,6 +527,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Hook { cmd } => match cmd {
             HookCmd::PrePush => return pre_push(&cli.dir),
+            HookCmd::Agent(args) => return Ok(agent_hook(&args)),
             HookCmd::Taint {
                 agent,
                 session,
@@ -445,6 +543,61 @@ fn run(cli: Cli) -> Result<ExitCode> {
 }
 
 // ------------------------------------------------------------------ helpers
+
+fn project_root(dir: &Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(d) = dir {
+        return Ok(d.clone());
+    }
+    let cwd = std::env::current_dir()?;
+    Ok(Hippo::discover(&cwd)
+        .map(|h| h.root)
+        .ok()
+        .or_else(git_toplevel)
+        .unwrap_or(cwd))
+}
+
+fn parse_agents(names: &[String]) -> Result<Vec<hippocampus::hooks::Agent>> {
+    let mut out = Vec::new();
+    for n in names {
+        if n == "all" {
+            out.extend(hippocampus::hooks::Agent::ALL);
+        } else {
+            out.push(n.parse()?);
+        }
+    }
+    out.dedup();
+    Ok(out)
+}
+
+/// Agent hooks never fail the agent: errors go to stderr, exit code is 0.
+fn agent_hook(args: &[String]) -> ExitCode {
+    use std::io::Read;
+    let (Some(agent), Some(event)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: hippo hook <agent> <event>");
+        return ExitCode::SUCCESS;
+    };
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let result = agent
+        .parse::<hippocampus::hooks::Agent>()
+        .and_then(|a| Ok((a, event.parse::<hippocampus::hooks::Event>()?)))
+        .and_then(|(a, e)| hippocampus::hooks::run(a, e, &input, &cwd).map(|o| (e, o)));
+    match result {
+        Ok((_, out)) => {
+            if !out.stdout.is_empty() {
+                println!("{}", out.stdout);
+            }
+        }
+        Err(e) => {
+            eprintln!("hippocampus hook: {e:#}");
+            if event.to_ascii_lowercase().contains("readfile") {
+                println!("{}", serde_json::json!({ "permission": "allow" }));
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
 
 fn human() -> Actor {
     let name = Command::new("git")
@@ -503,67 +656,11 @@ fn print_memory_line(m: &Memory) {
 }
 
 fn print_memory_full(m: &Memory) {
-    println!(
-        "{}  {}",
-        m.id(),
-        render::label(m.meta.kind, m.meta.tier, m.meta.status, m.meta.reviewed)
-    );
-    println!(
-        "  by {} (session {}) at {}",
-        m.meta.created_by.agent, m.meta.created_by.session, m.meta.created_at
-    );
-    println!("  sources: {}", render::source_summary(m));
-    for n in &m.meta.notes {
-        println!("  note: {n}");
-    }
-    for l in m.content().lines() {
-        println!("  | {l}");
-    }
+    print!("{}", render::memory_text(m));
 }
 
 fn print_lineage(l: &Lineage) {
-    print_memory_full(&l.memory);
-    if !l.ancestors.is_empty() {
-        println!("\nDerived from:");
-        for (depth, a) in &l.ancestors {
-            let pad = "  ".repeat(*depth);
-            match a {
-                Ok(m) => println!(
-                    "{pad}{} {} {}",
-                    m.id(),
-                    render::label(m.meta.kind, m.meta.tier, m.meta.status, m.meta.reviewed),
-                    render::one_line(&m.statement)
-                ),
-                Err(id) => println!("{pad}{id} (forgotten or missing)"),
-            }
-        }
-    }
-    if !l.derived_by.is_empty() {
-        println!("\nCited by:");
-        for m in &l.derived_by {
-            println!("  {} {}", m.id(), render::one_line(&m.statement));
-        }
-    }
-    if !l.events.is_empty() {
-        println!("\nLedger:");
-        for (writer, e) in &l.events {
-            let detail = e
-                .body
-                .detail
-                .as_ref()
-                .map(|d| d.to_string())
-                .unwrap_or_default();
-            println!(
-                "  {}  {:<10} {:<28} {} [{}#{}]",
-                e.body.ts,
-                format!("{:?}", e.body.op).to_lowercase(),
-                e.body.actor,
-                detail,
-                writer,
-                e.body.seq
-            );
-        }
-    }
+    print!("{}", render::lineage_text(l));
 }
 
 fn review(h: &Hippo) -> Result<()> {
@@ -608,17 +705,6 @@ fn review(h: &Hippo) -> Result<()> {
             }
             break;
         }
-    }
-    Ok(())
-}
-
-fn report_load_errors(h: &Hippo) -> Result<()> {
-    for e in h.index()?.errors()? {
-        eprintln!(
-            "warning: skipped malformed memory file {}: {}",
-            e.path.display(),
-            e.error
-        );
     }
     Ok(())
 }

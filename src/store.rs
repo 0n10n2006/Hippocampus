@@ -117,13 +117,28 @@ impl Store {
             fs::remove_file(old)?;
         }
         write_atomic(&path, memory.to_file_string()?.as_bytes())?;
+        self.bump_generation()?;
         Ok(path)
+    }
+
+    /// Marker rewritten on every write so the index notices changes even on
+    /// filesystems with coarse mtimes.
+    pub fn generation_path(&self) -> PathBuf {
+        self.private_dir
+            .parent()
+            .unwrap_or(&self.private_dir)
+            .join("generation")
+    }
+
+    fn bump_generation(&self) -> Result<()> {
+        write_atomic(&self.generation_path(), crate::model::new_id().as_bytes())
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {
         match self.find_path(id)? {
             Some(p) => {
                 fs::remove_file(p)?;
+                self.bump_generation()?;
                 Ok(true)
             }
             None => Ok(false),

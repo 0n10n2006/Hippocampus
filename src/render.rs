@@ -233,8 +233,80 @@ pub fn one_line(s: &str) -> String {
     }
 }
 
-pub fn short(id: &str) -> &str {
-    &id[..id.len().min(10)]
+/// One memory with its metadata, for `hippo show`-style output.
+pub fn memory_text(m: &Memory) -> String {
+    let mut out = format!(
+        "{}  {}\n  by {} (session {}) at {}\n  sources: {}\n",
+        m.id(),
+        label(m.meta.kind, m.meta.tier, m.meta.status, m.meta.reviewed),
+        m.meta.created_by.agent,
+        if m.meta.created_by.session.is_empty() {
+            "-"
+        } else {
+            &m.meta.created_by.session
+        },
+        m.meta.created_at,
+        source_summary(m)
+    );
+    for n in &m.meta.notes {
+        out.push_str(&format!("  note: {n}\n"));
+    }
+    let body = m.content();
+    if m.meta.status == Status::Quarantined {
+        out.push_str(&indent(&wrap_untrusted(m.id(), &body)));
+    } else {
+        for l in body.lines() {
+            out.push_str(&format!("  | {l}\n"));
+        }
+    }
+    out
+}
+
+/// "Why do you believe this?": sources, ancestors, dependents, ledger events.
+pub fn lineage_text(l: &crate::hippo::Lineage) -> String {
+    let mut out = memory_text(&l.memory);
+    if !l.ancestors.is_empty() {
+        out.push_str("\nDerived from:\n");
+        for (depth, a) in &l.ancestors {
+            let pad = "  ".repeat(*depth);
+            match a {
+                Ok(m) => out.push_str(&format!(
+                    "{pad}{} {} {}\n",
+                    m.id(),
+                    label(m.meta.kind, m.meta.tier, m.meta.status, m.meta.reviewed),
+                    one_line(&m.statement)
+                )),
+                Err(id) => out.push_str(&format!("{pad}{id} (forgotten or missing)\n")),
+            }
+        }
+    }
+    if !l.derived_by.is_empty() {
+        out.push_str("\nCited by:\n");
+        for m in &l.derived_by {
+            out.push_str(&format!("  {} {}\n", m.id(), one_line(&m.statement)));
+        }
+    }
+    if !l.events.is_empty() {
+        out.push_str("\nLedger:\n");
+        for (writer, e) in &l.events {
+            let detail = e
+                .body
+                .detail
+                .as_ref()
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  {}  {:<10} {:<28} {} [{}#{}]\n",
+                e.body.ts,
+                format!("{:?}", e.body.op).to_lowercase(),
+                e.body.actor,
+                detail,
+                writer,
+                e.body.seq
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

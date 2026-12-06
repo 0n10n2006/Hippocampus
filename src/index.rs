@@ -110,19 +110,63 @@ impl Index {
         Ok(sha256_hex(acc.as_bytes()))
     }
 
+    /// Cheap signature: the generation marker bumped by every Hippocampus
+    /// write, plus each memory directory's mtime and entry count. Catches our
+    /// own writes and files added or removed by git without a stat per file.
+    fn quick_signature(store: &Store) -> String {
+        let mut acc = fs::read_to_string(store.generation_path()).unwrap_or_default();
+        for dir in [&store.shared_dir, &store.private_dir] {
+            let mtime = fs::metadata(dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos());
+            let count = fs::read_dir(dir).map(|r| r.count()).unwrap_or(0);
+            acc.push_str(&format!("|{mtime:?}:{count}"));
+        }
+        acc
+    }
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
     /// Rebuild if the files changed since the last build. Returns the load
     /// errors recorded at the last build.
+    ///
+    /// When the quick signature is unchanged, the full per-file fingerprint
+    /// is skipped for up to `FULL_CHECK_SECS`; files edited in place by hand
+    /// are therefore picked up within that window (or by `hippo reindex`).
     pub fn sync(&mut self, store: &Store) -> Result<Vec<LoadError>> {
+        const FULL_CHECK_SECS: i64 = 30;
+        let quick = Self::quick_signature(store);
+        let now = chrono::Utc::now().timestamp();
+        let checked_at: i64 = self
+            .meta("full_checked_at")?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if self.meta("quick")?.as_deref() == Some(quick.as_str())
+            && (0..FULL_CHECK_SECS).contains(&(now - checked_at))
+        {
+            return self.errors();
+        }
         let fp = Self::fingerprint(store)?;
-        let current: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key='fingerprint'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if current.as_deref() != Some(fp.as_str()) {
+        if self.meta("fingerprint")?.as_deref() != Some(fp.as_str()) {
             self.rebuild_with(store, &fp)?;
         }
+        self.set_meta("quick", &quick)?;
+        self.set_meta("full_checked_at", &now.to_string())?;
         self.errors()
     }
 
