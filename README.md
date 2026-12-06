@@ -4,7 +4,7 @@ One shared memory per project that every coding agent can read and write, built 
 
 Start a task in Claude Code, continue it in Codex, debug it in Cursor. Every agent picks up where the last one stopped, and nothing an agent read on a web page can quietly turn into a rule the others obey.
 
-> **Status:** early development. The memory kernel, MCP server, hooks, installers, git trust policy and `hippo ci` work; the terminal UI and the poisoning suite are next. See [Roadmap](#roadmap).
+> **Status:** early development. The memory kernel, MCP server, hooks, installers, git trust policy, `hippo ci` and the terminal UI work; the poisoning suite and release packaging are next. See [Roadmap](#roadmap).
 
 ## The core rule
 
@@ -25,7 +25,7 @@ A memory's tier is the lowest tier among its sources and the memories it was der
 
 - Memory files: one Markdown file per memory with TOML front matter under `.hippocampus/memories/`, readable in any pull request diff.
 - Trust engine: source tiers, session taint, kind × tier status table, and holding directives from sessions without hook telemetry.
-- Review: approve, reject, retract and an interactive `hippo review`; approvals require an interactive terminal.
+- Review: `hippo tui` (Inbox, Memories, Handoffs and Audit tabs; lineage and forget previews), plus `hippo review`, `approve`, `reject` and `retract` on the command line. Approvals require an interactive terminal.
 - `supersedes` cannot be used to switch off a reviewed rule: the replacement only retires it once a person approves.
 - Lineage: `hippo why` shows sources, the derived-from chain, what cites a memory, and its ledger events.
 - Forget with cascade: `hippo forget --source issue:482 --dry-run` previews; memories with independent support survive with the source trimmed (and keep their tier).
@@ -60,6 +60,21 @@ cd your-repo && hippo install all
 | Antigravity | `.agents/mcp_config.json` | Opt-in: `--experimental-hooks` | Hook format unconfirmed; without hooks, its rules and procedures wait for approval |
 
 `hippo install` also adds a short managed block to `AGENTS.md` and `CLAUDE.md` telling agents to call `hippo_briefing` first, cite sources and save handoffs.
+
+### Reviewing
+
+`hippo tui` opens on the inbox: pending proposals, unreviewed rules and procedures, and quarantined content.
+
+| Key | Action |
+| --- | --- |
+| `a` / `t` | Approve: active, reviewed, T0 |
+| `r` | Reject with a reason |
+| `e` | Edit the memory file in `$EDITOR` |
+| `enter` | Lineage ("why"); `enter` on a line jumps to that memory |
+| `F` | Forget, with a dry-run preview of the cascade |
+| `x` | Retract |
+| `/`, `f`, `s` | Search, filter by kind, filter by status (Memories tab) |
+| `1`–`4`, `tab` | Inbox, Memories, Handoffs, Audit |
 
 ### Memories arriving by git
 
@@ -125,7 +140,7 @@ The second command prints `[rule · T2 · pending · proposal, not binding]` wit
 1. **Kernel** (done): data model, trust engine, ledger, index, CLI, trust tests.
 2. **MCP server** (done): `hippo serve` with all eight tools.
 3. **Hooks and installers** (done): `hippo install`, session start briefing, post-tool-use taint, stop handoff nudge. Antigravity hooks still to be confirmed.
-4. **TUI**: ratatui inbox, memories, lineage, handoffs, audit and forget views.
+4. **TUI** (done): ratatui inbox, memories, lineage, handoffs, audit and forget views.
 5. **Git trust and CI** (done): `others-pending` and `signed` policies, `hippo ci` for pull requests.
 6. **Poisoning suite and launch**: 50+ scripted attacks per agent, laundering tests, handoff benchmarks.
 

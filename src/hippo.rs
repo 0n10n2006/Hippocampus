@@ -715,14 +715,17 @@ impl Hippo {
         Ok(m)
     }
 
-    /// Items that need a person: pending, quarantined, and active-unreviewed.
+    /// Items that need a person: pending, quarantined, and unreviewed
+    /// directives (facts at T1/T2 are trusted context and need no review).
     pub fn inbox(&self) -> Result<Vec<Memory>> {
         let mut items: Vec<Memory> = self
             .load_effective()?
             .into_iter()
             .filter(|m| {
                 matches!(m.meta.status, Status::Pending | Status::Quarantined)
-                    || (m.meta.status == Status::Active && !m.meta.reviewed)
+                    || (m.meta.status == Status::Active
+                        && !m.meta.reviewed
+                        && m.meta.kind.is_directive())
             })
             .collect();
         items.sort_by(|a, b| b.meta.id.cmp(&a.meta.id));
@@ -946,6 +949,48 @@ impl Hippo {
         }
         write_atomic(&path, render_handoff(&h)?.as_bytes())?;
         Ok(path)
+    }
+
+    /// Latest handoff per branch, with the number of older versions.
+    pub fn list_handoffs(&self) -> Result<Vec<(Handoff, usize)>> {
+        let dir = self.handoff_dir();
+        let mut out = Vec::new();
+        if !dir.exists() {
+            return Ok(out);
+        }
+        for entry in fs::read_dir(&dir)? {
+            let p = entry?.path();
+            if p.extension().is_none_or(|e| e != "md") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(h) = parse_handoff(&text) else {
+                continue;
+            };
+            let hist = dir.join("history").join(branch_file_name(&h.branch));
+            let n = fs::read_dir(hist).map(|r| r.count()).unwrap_or(0);
+            out.push((h, n));
+        }
+        out.sort_by_key(|h| std::cmp::Reverse(h.0.saved_unix));
+        Ok(out)
+    }
+
+    /// Delete a branch's latest handoff and its history.
+    pub fn delete_handoff(&self, branch: &str) -> Result<()> {
+        let path = self.handoff_file(branch);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        let hist = self
+            .handoff_dir()
+            .join("history")
+            .join(branch_file_name(branch));
+        if hist.exists() {
+            fs::remove_dir_all(hist)?;
+        }
+        Ok(())
     }
 
     pub fn load_handoff(&self, branch: Option<&str>) -> Result<Option<Handoff>> {

@@ -19,6 +19,7 @@ pub mod model;
 pub mod render;
 pub mod store;
 pub mod trust;
+pub mod tui;
 
 pub use hippo::{ForgetPlan, ForgetTarget, Handoff, Hippo, RememberInput};
 pub use model::{Kind, Memory, Source, SourceType, Status, Tier, Visibility};

@@ -44,6 +44,8 @@ enum Cmd {
     Show { id: String },
     /// Explain a memory: sources, lineage, reviews and ledger events.
     Why { id: String },
+    /// Terminal UI: inbox, memories, lineage, handoffs, audit, forget.
+    Tui,
     /// Pending, unreviewed and quarantined memories.
     Inbox,
     /// Walk the inbox and approve or reject each item (interactive).
@@ -335,6 +337,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             for m in items {
                 print_memory_line(&m);
             }
+        }
+        Cmd::Tui => {
+            require_tty("the review UI")?;
+            let h = open(&cli.dir)?;
+            hippocampus::tui::run(h, human())?;
         }
         Cmd::Review => {
             require_tty("reviewing memories")?;
